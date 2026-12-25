@@ -33,13 +33,94 @@ canvas:focus { outline: none; }
 <canvas id="canvas" tabindex="0"></canvas>
 <div id="cover">
 	<h1>REDWOOD</h1>
-	<p>Hold out around the crashed lander until rescue arrives.</p>
+	<p>Pitch a tent, build a camp, and live until rescue arrives.</p>
 	<progress id="bar"></progress>
 	<p id="state" role="status">Loading</p>
 	<noscript>Redwood needs JavaScript.</noscript>
 </div>
 <script>
-// Sound keeps playing in a tab in the background, while the browser stops the game itself.
+// The game's side of this page. src/core/browser.gd sets and reads these.
+const redwood = window.redwood = {
+	// Go on while the tab is in the background, because friends are in the same game.
+	keepGoing: false,
+	askBeforeLeaving: false,
+	onHidden: null,
+	onLeaving: null,
+	// Where friends can open the game too. A page from a disk has no such address.
+	address: location.protocol.startsWith("http") ? location.origin + location.pathname : "",
+};
+
+// A browser draws no frames for a tab in the background, and the game runs on those frames. With
+// friends in the game a clock in a worker takes over, which browsers leave alone.
+{
+	const drawFrame = window.requestAnimationFrame.bind(window);
+	const cancelFrame = window.cancelAnimationFrame.bind(window);
+	const waiting = new Map();
+	let last = 0;
+	const run = (id, time) => {
+		const frame = waiting.get(id);
+		if (frame) {
+			waiting.delete(id);
+			cancelFrame(frame.handle);
+			frame.callback(time);
+		}
+	};
+	window.requestAnimationFrame = (callback) => {
+		const id = ++last;
+		waiting.set(id, { callback, handle: drawFrame((time) => run(id, time)) });
+		return id;
+	};
+	window.cancelAnimationFrame = (id) => {
+		const frame = waiting.get(id);
+		if (frame) {
+			waiting.delete(id);
+			cancelFrame(frame.handle);
+		}
+	};
+	// 20 times a second, as often as the rules of the game do something. The clock waits to be asked
+	// for the next tick: on a slow computer ticks would pile up otherwise, and with them everything
+	// that friends send.
+	const source = "let due = 0; onmessage = () => { due = Math.max(due + 50, performance.now()); setTimeout(() => postMessage(0), due - performance.now()); };";
+	let clock = null;
+	let isTicking = false;
+	const check = () => {
+		if (isTicking || !document.hidden || !redwood.keepGoing) {
+			return;
+		}
+		if (!clock) {
+			clock = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
+			clock.onmessage = () => {
+				isTicking = false;
+				if (document.hidden && redwood.keepGoing) {
+					[...waiting.keys()].forEach((id) => run(id, performance.now()));
+				}
+				check();
+			};
+		}
+		isTicking = true;
+		clock.postMessage(0);
+	};
+	document.addEventListener("visibilitychange", () => {
+		if (redwood.onHidden) {
+			redwood.onHidden(document.hidden);
+		}
+		check();
+	});
+}
+
+window.addEventListener("beforeunload", (event) => {
+	if (redwood.askBeforeLeaving) {
+		event.preventDefault();
+	}
+});
+window.addEventListener("pagehide", () => {
+	if (redwood.onLeaving) {
+		redwood.onLeaving();
+	}
+});
+
+// Sound keeps playing in a tab in the background, while the browser stops the game itself. A game
+// that goes on may be heard.
 {
 	const contexts = [];
 	const Original = window.AudioContext;
@@ -52,7 +133,7 @@ canvas:focus { outline: none; }
 		};
 		let paused = [];
 		document.addEventListener("visibilitychange", () => {
-			if (document.hidden) {
+			if (document.hidden && !redwood.keepGoing) {
 				paused = contexts.filter((context) => context.state === "running");
 				paused.forEach((context) => context.suspend());
 			} else {
@@ -66,7 +147,7 @@ canvas:focus { outline: none; }
 <script src="index.js"></script>
 <script>
 {
-	const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":9349204,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+	const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":9649480,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 	const cover = document.getElementById("cover");
 	const bar = document.getElementById("bar");
 	const state = document.getElementById("state");
@@ -76,7 +157,9 @@ canvas:focus { outline: none; }
 		state.textContent = "Redwood could not start.\n" + (reason && reason.message ? reason.message : reason);
 	};
 	// Launch options, as after "--" on the command line: index.html?--solo&--difficulty=easy
-	const options = location.search.slice(1).split("&").map(decodeURIComponent).filter((option) => option.startsWith("--"));
+	// An invite link ends in ?join= and the code.
+	const options = location.search.slice(1).split("&").map(decodeURIComponent)
+		.map((option) => option.replace(/^join=/, "--invite=")).filter((option) => option.startsWith("--"));
 	if (options.length) {
 		config.args = [...config.args, "--", ...options];
 	}
